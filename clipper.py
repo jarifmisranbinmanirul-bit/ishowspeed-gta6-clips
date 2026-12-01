@@ -3,6 +3,8 @@
 
 Requires FFmpeg installed on PATH. Uses loudness as a rough candidate signal;
 it does not understand whether a moment is funny or visually interesting.
+A direct video-file URL may be supplied with --input-url. A YouTube watch-page
+URL is not a direct video file and is not supported.
 """
 from __future__ import annotations
 
@@ -11,7 +13,9 @@ import csv
 import math
 import subprocess
 import tempfile
+import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import soundfile as sf
@@ -20,6 +24,43 @@ from faster_whisper import WhisperModel
 
 def run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
+
+
+def download_direct_video(url: str, output_dir: Path) -> Path:
+    """Download a direct, authorized video-file URL (not a webpage/watch URL)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise SystemExit("--input-url must be a direct http(s) video-file URL")
+
+    suffix = Path(parsed.path).suffix.lower()
+    if suffix not in (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpeg", ".mpg"):
+        suffix = ".mp4"
+    destination = output_dir / f"source_download{suffix}"
+
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            content_type = response.headers.get("Content-Type", "").lower()
+            if "text/html" in content_type:
+                raise SystemExit(
+                    "That URL returned a webpage, not a video file. "
+                    "Use an authorized direct video-file download URL."
+                )
+            with destination.open("wb") as target:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    target.write(chunk)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        raise SystemExit(f"Could not download the direct video URL: {exc}") from exc
+
+    if not destination.exists() or destination.stat().st_size == 0:
+        raise SystemExit("The download was empty. Check the direct video URL.")
+    print(f"Downloaded source file: {destination} ({destination.stat().st_size:,} bytes)")
+    return destination
 
 
 def probe_duration(path: Path) -> float:
@@ -49,7 +90,6 @@ def select_windows(audio_path: Path, duration: float, count: int, clip_len: int)
         math.sqrt(float(np.mean(audio[i * hop:(i + 1) * hop] ** 2)) + 1e-12)
         for i in range(usable)
     ])
-    # Score 1-second bins in 5-second-start increments, favoring sustained energy.
     candidates = []
     step = 5
     for start in range(0, max(1, usable - clip_len + 1), step):
@@ -70,7 +110,9 @@ def select_windows(audio_path: Path, duration: float, count: int, clip_len: int)
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--input", required=True, type=Path)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", type=Path, help="Local video file")
+    source.add_argument("--input-url", help="Direct authorized video-file URL (not a YouTube watch link)")
     p.add_argument("--output", default=Path("clips"), type=Path)
     p.add_argument("--count", default=32, type=int)
     p.add_argument("--duration", default=30, type=int)
@@ -79,16 +121,17 @@ def main() -> None:
     p.add_argument("--model", default="small", help="Whisper model size: tiny, base, small, medium")
     args = p.parse_args()
 
-    if not args.input.exists():
-        raise SystemExit(f"Input file not found: {args.input}")
     args.output.mkdir(parents=True, exist_ok=True)
-    total = probe_duration(args.input)
+    input_path = args.input if args.input else download_direct_video(args.input_url, args.output)
+    if not input_path.exists():
+        raise SystemExit(f"Input file not found: {input_path}")
+    total = probe_duration(input_path)
     if args.duration < 20 or args.duration > 40:
         raise SystemExit("--duration must be between 20 and 40 seconds")
 
     with tempfile.TemporaryDirectory() as temp:
         wav = Path(temp) / "audio.wav"
-        run(["ffmpeg", "-y", "-i", str(args.input), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
+        run(["ffmpeg", "-y", "-i", str(input_path), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
         windows = select_windows(wav, total, args.count, args.duration)
         model = WhisperModel(args.model, device="cpu", compute_type="int8")
 
@@ -100,7 +143,7 @@ def main() -> None:
             srt = args.output / f"{stem}.srt"
             mp4 = args.output / f"{stem}.mp4"
             segments, _ = model.transcribe(
-                str(args.input), language=None, vad_filter=True,
+                str(input_path), language=None, vad_filter=True,
                 clip_timestamps=[start, end]
             )
             with srt.open("w", encoding="utf-8") as f:
@@ -115,14 +158,13 @@ def main() -> None:
                         return f"{h:02}:{m:02}:{sec:02},{milli:03}"
                     f.write(f"{n}\n{stamp(a)} --> {stamp(b)}\n{seg.text.strip()}\n\n")
 
-            # Facecam on top, gameplay below; subtitles are burned in.
             filters = (
                 f"[0:v]crop={fw}:{fh}:{fx}:{fy},scale=1080:960[face];"
                 f"[0:v]crop={gw}:{gh}:{gx}:{gy},scale=1080:960[game];"
                 f"[face][game]vstack=inputs=2,subtitles='{srt.as_posix()}'[v]"
             )
             run([
-                "ffmpeg", "-y", "-ss", str(start), "-i", str(args.input),
+                "ffmpeg", "-y", "-ss", str(start), "-i", str(input_path),
                 "-t", str(args.duration), "-filter_complex", filters,
                 "-map", "[v]", "-map", "0:a?", "-c:v", "libx264",
                 "-preset", "veryfast", "-crf", "23", "-c:a", "aac",
