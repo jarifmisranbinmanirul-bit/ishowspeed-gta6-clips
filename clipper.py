@@ -17,6 +17,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
+import yt_dlp
+
 import numpy as np
 import soundfile as sf
 from faster_whisper import WhisperModel
@@ -61,6 +63,41 @@ def download_direct_video(url: str, output_dir: Path) -> Path:
         raise SystemExit("The download was empty. Check the direct video URL.")
     print(f"Downloaded source file: {destination} ({destination.stat().st_size:,} bytes)")
     return destination
+
+
+def download_youtube_video(url: str, output_dir: Path) -> Path:
+    """Fetch a publicly accessible YouTube video using yt-dlp."""
+    if "youtube.com/" not in url and "youtu.be/" not in url:
+        raise SystemExit("--youtube-url must be a YouTube video URL")
+    template = str(output_dir / "source_youtube.%(ext)s")
+    options = {
+        "format": "bestvideo*+bestaudio/best",
+        "outtmpl": template,
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": False,
+        "no_warnings": False,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        raise SystemExit(
+            "YouTube download failed. The video may be unavailable, restricted, "
+            "or unsupported by the current extractor. Details: " + str(exc)
+        ) from exc
+
+    candidates = [
+        path for path in output_dir.glob("source_youtube.*")
+        if path.is_file() and not path.name.endswith((".part", ".ytdl"))
+    ]
+    if not candidates:
+        raise SystemExit("yt-dlp finished but no downloaded video file was found.")
+    # Prefer the MP4 created by FFmpeg merging.
+    candidates.sort(key=lambda path: (path.suffix.lower() != ".mp4", -path.stat().st_size))
+    video_path = candidates[0]
+    print(f"YouTube source saved: {video_path} ({video_path.stat().st_size:,} bytes)")
+    return video_path
 
 
 def probe_duration(path: Path) -> float:
@@ -112,7 +149,8 @@ def main() -> None:
     p = argparse.ArgumentParser()
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--input", type=Path, help="Local video file")
-    source.add_argument("--input-url", help="Direct authorized video-file URL (not a YouTube watch link)")
+    source.add_argument("--input-url", help="Direct authorized video-file URL")
+    source.add_argument("--youtube-url", help="YouTube video URL to fetch in the cloud")
     p.add_argument("--output", default=Path("clips"), type=Path)
     p.add_argument("--count", default=32, type=int)
     p.add_argument("--duration", default=30, type=int)
@@ -122,7 +160,12 @@ def main() -> None:
     args = p.parse_args()
 
     args.output.mkdir(parents=True, exist_ok=True)
-    input_path = args.input if args.input else download_direct_video(args.input_url, args.output)
+    if args.input:
+        input_path = args.input
+    elif args.input_url:
+        input_path = download_direct_video(args.input_url, args.output)
+    else:
+        input_path = download_youtube_video(args.youtube_url, args.output)
     if not input_path.exists():
         raise SystemExit(f"Input file not found: {input_path}")
     total = probe_duration(input_path)
